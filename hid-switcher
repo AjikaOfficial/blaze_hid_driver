@@ -1,0 +1,278 @@
+#!/usr/bin/env bash 
+set -euo pipefail 
+
+STATE_DIR="/var/lib/hid-switcher" 
+STATE_FILE="$STATE_DIR/devices.conf" 
+
+mkdir -p "$STATE_DIR" 
+
+if [[ $EUID -ne 0 ]]; then 
+    echo "This script must be run as root." 
+    echo "Usage: sudo $0" 
+    exit 1 
+fi 
+
+# ----------------------------- 
+# State management 
+# ----------------------------- 
+save_state() { 
+    local id="$1" 
+    local name="$2" 
+    local phys="$3" 
+    local old_driver="$4" 
+    local new_driver="$5" 
+    
+    mkdir -p "$STATE_DIR" 
+    
+    { 
+        echo "[$id]" 
+        echo "name=$name" 
+        echo "phys=$phys" 
+        echo "previous_driver=$old_driver" 
+        echo "current_driver=$new_driver" 
+        echo 
+    } >> "$STATE_FILE" 
+} 
+
+get_saved_driver() { 
+    local id="$1" 
+    
+    [[ -f "$STATE_FILE" ]] || return 
+   
+    awk -v id="[$id]" ' 
+       $0 == id {found=1} 
+        found && /^current_driver=/ { 
+        split($0,a,"=") 
+        print a[2]
+        exit 
+    } 
+    ' "$STATE_FILE" 
+} 
+
+# ----------------------------- 
+# HID information 
+# ----------------------------- 
+driver_of() { 
+    local dev="$1" 
+
+    if [[ -L "$dev/driver" ]]; then 
+        basename "$(readlink "$dev/driver")" 
+    else 
+        echo "unbound" 
+    fi 
+} 
+
+show_device() { 
+    local dev="$1" 
+
+    echo "--------------------------------------------" 
+    echo "Device:" 
+    echo " $(basename "$dev")" 
+    echo 
+
+    echo "Name:" 
+    grep '^HID_NAME=' "$dev/uevent" 2>/dev/null \
+        | cut -d= -f2- \
+        || echo "Unknown" 
+
+    echo
+
+    if [[ -f "$dev/uevent" ]]; then 
+        echo "Uevent:" 
+        grep -E \
+        'HID_ID|HID_NAME|HID_PHYS|HID_UNIQ|MODALIAS' \
+        "$dev/uevent" || true 
+    fi 
+
+    echo 
+
+    echo "Driver:" 
+    driver_of "$dev" 
+
+    echo "--------------------------------------------" 
+} 
+
+# ----------------------------- 
+# Device discovery 
+# ----------------------------- 
+find_devices() { 
+    for dev in /sys/bus/hid/devices/*; do 
+        [[ -d "$dev" ]] || continue 
+        
+        # Only include real HID devices with uevent data 
+        if [[ -f "$dev/uevent" ]]; then 
+            echo "$dev" 
+        fi 
+    done | sort 
+} 
+
+mapfile -t DEVICES < <(find_devices) 
+
+if [[ ${#DEVICES[@]} -eq 0 ]]; then 
+    echo "No HID devices found in /sys/bus/hid/devices." 
+    echo 
+    echo "Try:" 
+    echo " ls /sys/bus/hid/devices/" 
+    exit 1 
+fi 
+
+# ----------------------------- 
+# Restore menu 
+# ----------------------------- 
+if [[ -f "$STATE_FILE" ]]; then 
+    echo 
+    echo "Previously modified devices:" 
+    echo 
+    
+    while read -r line; do 
+        if [[ "$line" =~ ^\[.*\]$ ]]; then 
+            ID="${line:1:${#line}-2}" 
+            SAVED=$(get_saved_driver "$ID" || true) 
+            if [[ -n "$SAVED" ]]; then 
+                echo " $ID -> $SAVED" 
+            fi 
+        fi 
+    done < "$STATE_FILE" 
+    echo 
+fi 
+
+# ----------------------------- 
+# Device selection 
+# ----------------------------- 
+
+echo 
+echo "Available HID devices:" 
+echo 
+
+for i in "${!DEVICES[@]}"; do 
+
+    DEV="${DEVICES[$i]}" 
+
+    NAME=$(grep '^HID_NAME=' "$DEV/uevent" 2>/dev/null | cut -d= -f2-) 
+
+    if [[ -z "$NAME" ]]; then 
+        NAME="Unknown" 
+    fi 
+
+    DRIVER=$(driver_of "$DEV") 
+
+    echo "[$i] $(basename "$DEV")" 
+    echo " $NAME" 
+    echo " Driver: $DRIVER" 
+    echo 
+done 
+
+read -rp "Select HID device: " INDEX 
+
+if ! [[ "$INDEX" =~ ^[0-9]+$ ]] || 
+    (( INDEX >= ${#DEVICES[@]} )); then 
+    echo "Invalid selection." 
+    exit 1 
+fi 
+
+DEVICE="${DEVICES[$INDEX]}" 
+
+echo 
+
+show_device "$DEVICE" 
+
+CURRENT=$(driver_of "$DEVICE") 
+
+if [[ "$CURRENT" == "sony" ]]; then 
+    TARGET="blaze_hid" 
+elif [[ "$CURRENT" == "blaze_hid" ]]; then 
+    TARGET="sony" 
+else 
+    echo 
+    echo "Current driver is: $CURRENT" 
+    echo 
+    echo "Available targets:" 
+    echo "1) hid_sony" 
+    echo "2) blaze_hid" 
+    
+    read -rp "Select target driver: " TARGET_NUM 
+    
+    case "$TARGET_NUM" in 
+        1) 
+            TARGET="sony" 
+            ;; 
+        2) 
+            TARGET="blaze_hid" 
+            ;; 
+        *) 
+            echo "Invalid selection." 
+            exit 1 
+            ;; 
+    esac 
+fi 
+
+if [[ "$CURRENT" == "$TARGET" ]]; then 
+    echo 
+    echo "Already using $TARGET." 
+    exit 0 
+fi 
+
+echo 
+echo "Switch:" 
+echo " From: $CURRENT" 
+echo " To: $TARGET" 
+
+read -rp "Continue? [y/N] " ANSWER 
+
+case "$ANSWER" in 
+    y|Y) 
+        ;; 
+    *) 
+        echo "Cancelled." 
+        exit 0 
+        ;;     
+esac 
+    
+# ----------------------------- 
+# Switch drivers 
+# ----------------------------- 
+DEVICE_ID=$(basename "$DEVICE") 
+NAME=$(grep '^HID_NAME=' "$DEVICE/uevent" 2>/dev/null | cut -d= -f2-)
+
+if [[ -z "$NAME" ]]; then 
+    NAME="Unknown" 
+fi 
+
+PHYS=$(grep HID_PHYS "$DEVICE/uevent" \
+    | cut -d= -f2 || echo Unknown) 
+
+echo 
+echo "Saving state..." 
+
+save_state \
+    "$(grep HID_ID "$DEVICE/uevent" | cut -d= -f2)" \
+    "$NAME" \
+    "$PHYS" \
+    "$CURRENT" \
+    "$TARGET" 
+    
+echo "Unbinding $CURRENT..." 
+
+if [[ "$CURRENT" != "unbound" ]]; then 
+    echo -n "$DEVICE_ID" \
+        > "/sys/bus/hid/drivers/$CURRENT/unbind" 
+fi 
+
+sleep 1 
+
+echo "Loading $TARGET..." 
+
+if [[ "$TARGET" == "blaze_hid" ]]; then 
+    modprobe blaze_hid 
+else 
+    modprobe hid_sony 
+fi 
+
+sleep 1 
+
+echo "Binding $TARGET..." 
+echo -n "$DEVICE_ID" \
+    > "/sys/bus/hid/drivers/$TARGET/bind" 
+    
+echo 
+echo "Driver switch complete."

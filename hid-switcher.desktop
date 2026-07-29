@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HID Driver Switcher
+Comment=Switch between HID drivers
+Exec=pkexec /usr/local/bin/hid-switcher
+Icon=input-gaming
+Terminal=true
+Categories=Utility;Game;
